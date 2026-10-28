@@ -13,17 +13,20 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, QTimer, QSettings
 from PySide6.QtGui import QFont, QAction, QActionGroup
 import pyqtgraph as pg
+import pandas as pd
 
 from data_model import VDRDataModel
-from plot_widget import PlotCanvas
+from plot_widget import PlotCanvas, _dt_index_to_epoch
 from vdr_parser import VARIABLE_CATEGORIES, get_category
 from theme import get_theme, THEMES
+
+BUILD_VERSION = "20261028"
 
 
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("VDR Visualizer  —  OpenCPN Voyage Data Recorder")
+        self.setWindowTitle(f"VDR Visualizer - Voyage Data Record Analyzer (Build {BUILD_VERSION})")
         self.resize(1400, 900)
 
         self.model = VDRDataModel()
@@ -44,6 +47,8 @@ class MainWindow(QMainWindow):
         # Central canvas
         self.canvas = PlotCanvas()
         self.canvas.set_theme(self.theme)
+        self.canvas.time_sync_changed.connect(self._on_canvas_time_sync_changed)
+        self.canvas.pin_newest_changed.connect(self._on_canvas_pin_newest_changed)
         
         self.splitter.addWidget(self.config_panel)
         self.splitter.addWidget(self.canvas)
@@ -76,6 +81,16 @@ class MainWindow(QMainWindow):
         self.plot_newest_top: Dict[int, bool] = {}
 
         self.update_grid()
+
+        saved_sync = self.settings.value("sync_time", "false") == "true"
+        if saved_sync:
+            self.chk_sync_time.setChecked(True)
+            self.canvas.set_time_sync(True)
+
+        saved_pin = self.settings.value("pin_newest", "false") == "true"
+        if saved_pin:
+            self.chk_pin_newest.setChecked(True)
+            self.canvas.set_pin_newest(True)
 
     # ── Menu Bar ──────────────────────────────────────────────
     def _build_menu(self):
@@ -174,6 +189,12 @@ class MainWindow(QMainWindow):
         self.spin_cols.valueChanged.connect(self.update_grid)
         gl.addWidget(self.spin_cols)
         ll.addLayout(gl)
+
+        self.chk_sync_time = QCheckBox("Lock Time Axes (Sync Rows)")
+        self.chk_sync_time.setToolTip("Keep time axis in sync across all rows while allowing independent Y zooms")
+        self.chk_sync_time.toggled.connect(self._on_sync_time_checkbox_toggled)
+        ll.addWidget(self.chk_sync_time)
+
         layout.addWidget(grp_layout)
 
         # ── Variables Section ──
@@ -232,6 +253,15 @@ class MainWindow(QMainWindow):
         self.spin_hours.setSpecialValueText("All data")
         self.spin_hours.valueChanged.connect(self.update_all_plots)
         flt.addWidget(self.spin_hours)
+
+        self.chk_pin_newest = QCheckBox("Pin newest data to edge (right / top)")
+        self.chk_pin_newest.setToolTip(
+            "Always automatically place the latest datapoint at the right end\n"
+            "(or top/bottom in vertical mode). In combination with Auto-Refresh\n"
+            "and Time Range, this keeps the view focused on the latest data."
+        )
+        self.chk_pin_newest.toggled.connect(self._on_pin_newest_checkbox_toggled)
+        flt.addWidget(self.chk_pin_newest)
 
         layout.addWidget(grp_filter)
 
@@ -418,7 +448,7 @@ class MainWindow(QMainWindow):
         last_dir = self.settings.value("last_dir", "")
         files, _ = QFileDialog.getOpenFileNames(
             self, "Select VDR Files", last_dir,
-            "VDR Files (*.vdr *.txt *.csv);;All Files (*)"
+            "VDR Files (*.vdr *.txt *.csv *.log);;All Files (*)"
         )
         if files:
             self.settings.setValue("last_dir", os.path.dirname(files[0]))
@@ -584,6 +614,28 @@ class MainWindow(QMainWindow):
             self.refresh_timer.setInterval(val * 1000)
             self.status.showMessage(f"Auto-refresh updated ({val}s)")
 
+    def _on_sync_time_checkbox_toggled(self, checked: bool):
+        self.canvas.set_time_sync(checked)
+        self.settings.setValue("sync_time", "true" if checked else "false")
+
+    def _on_canvas_time_sync_changed(self, enabled: bool):
+        self.chk_sync_time.blockSignals(True)
+        self.chk_sync_time.setChecked(enabled)
+        self.chk_sync_time.blockSignals(False)
+        self.settings.setValue("sync_time", "true" if enabled else "false")
+
+    def _on_pin_newest_checkbox_toggled(self, checked: bool):
+        self.canvas.set_pin_newest(checked)
+        self.settings.setValue("pin_newest", "true" if checked else "false")
+        self.update_all_plots()
+
+    def _on_canvas_pin_newest_changed(self, enabled: bool):
+        self.chk_pin_newest.blockSignals(True)
+        self.chk_pin_newest.setChecked(enabled)
+        self.chk_pin_newest.blockSignals(False)
+        self.settings.setValue("pin_newest", "true" if enabled else "false")
+        self.update_all_plots()
+
     # ── Grid / plot management ────────────────────────────────
     def update_grid(self):
         r = self.spin_rows.value()
@@ -632,6 +684,35 @@ class MainWindow(QMainWindow):
         )
 
         pw.plot_data(df)
+
+        span_seconds = (hours * 3600.0) if hours > 0 else None
+        pw._time_span_seconds = span_seconds
+
+        if self.canvas.pin_newest_enabled:
+            # Place the last datapoint at the right/end edge (top/bottom in vertical mode)
+            if self.canvas.time_sync_enabled and self.model.raw_data is not None and not self.model.raw_data.empty:
+                global_end_dt = self.model.raw_data.index.max()
+                t_max = _dt_index_to_epoch(pd.DatetimeIndex([global_end_dt]))[0]
+            elif pw.has_data():
+                t_max = pw._x_data[-1]
+            else:
+                t_max = None
+
+            if t_max is not None:
+                if span_seconds is None or span_seconds <= 0:
+                    if pw.has_data() and len(pw._x_data) > 1:
+                        eff_span = pw._x_data[-1] - pw._x_data[0]
+                    else:
+                        eff_span = 3600.0
+                else:
+                    eff_span = span_seconds
+                t_min = t_max - eff_span
+                pw.set_time_range(t_min, t_max)
+        elif self.canvas.time_sync_enabled:
+            master_range = self.canvas.get_active_time_range(exclude_idx=plot_idx)
+            if master_range is not None:
+                pw.set_time_range(master_range[0], master_range[1])
+
         pw.title_label.setText(
             f"Plot {plot_idx + 1}  —  " + ", ".join(varlist)
         )

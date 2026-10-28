@@ -70,12 +70,17 @@ class PlotWidget(QWidget):
     Dark themed for sailing / night use.
     """
     crosshair_moved = Signal(float)  # emits epoch time for cross-plot sync
+    sync_time_requested = Signal(bool, object)  # emits (enabled, self)
+    time_range_changed = Signal(object, tuple)  # emits (self, (t_min, t_max))
+    pin_newest_requested = Signal(bool, object)  # emits (enabled, self)
 
     def __init__(self, theme: Theme, orientation: str = 'horizontal', invert_y: bool = True, parent=None):
         super().__init__(parent)
         self.theme = theme
         self.orientation = orientation
         self.invert_y = invert_y
+        self.pin_newest = False
+        self._time_span_seconds: Optional[float] = None
         self.setStyleSheet(f"background: {self.theme.bg_app};")
 
         self._main_layout = QVBoxLayout(self)
@@ -95,15 +100,21 @@ class PlotWidget(QWidget):
         header_layout.addWidget(self.title_label)
         
         # Zoom to Fit buttons
+        accent = self.theme.curves[0] if self.theme.curves else "#00D4FF"
         btn_style = (
-            f"background: {self.theme.bg_plot}; color: {self.theme.fg_text}; "
-            f"border: 1px solid {self.theme.fg_dim}; border-radius: 2px; font-size: 10px;"
+            f"QPushButton {{ "
+            f"  background: {self.theme.bg_plot}; color: {self.theme.fg_text}; "
+            f"  border: 1px solid {self.theme.fg_dim}; border-radius: 2px; font-size: 10px; "
+            f"}} "
+            f"QPushButton:hover {{ "
+            f"  border-color: {accent}; "
+            f"}}"
         )
         
         self.btn_fit_x = QPushButton("⛶ Fit X")
         self.btn_fit_x.setFixedSize(50, 20)
         self.btn_fit_x.setStyleSheet(btn_style)
-        self.btn_fit_x.clicked.connect(lambda: self.pg_widget.enableAutoRange(axis=pg.ViewBox.XAxis))
+        self.btn_fit_x.clicked.connect(self._fit_x)
         header_layout.addWidget(self.btn_fit_x)
         
         self.btn_fit_y = QPushButton("⛶ Fit Y")
@@ -117,6 +128,37 @@ class PlotWidget(QWidget):
         self.btn_fit.setStyleSheet(btn_style)
         self.btn_fit.clicked.connect(self._auto_range)
         header_layout.addWidget(self.btn_fit)
+
+        # Lock / Sync Time Axis button
+        sync_btn_style = (
+            f"QPushButton {{ "
+            f"  background: {self.theme.bg_plot}; color: {self.theme.fg_text}; "
+            f"  border: 1px solid {self.theme.fg_dim}; border-radius: 2px; font-size: 10px; "
+            f"}} "
+            f"QPushButton:hover {{ "
+            f"  border-color: {accent}; color: {accent}; "
+            f"}} "
+            f"QPushButton:checked {{ "
+            f"  background: {self.theme.fg_dim}; color: {accent}; "
+            f"  border: 1px solid {accent}; font-weight: bold; "
+            f"}}"
+        )
+        self.btn_sync_time = QPushButton("🔗 Sync T")
+        self.btn_sync_time.setCheckable(True)
+        self.btn_sync_time.setFixedSize(65, 20)
+        self.btn_sync_time.setStyleSheet(sync_btn_style)
+        self.btn_sync_time.setToolTip("Lock / sync time axis across all rows (allows independent Y zoom)")
+        self.btn_sync_time.clicked.connect(self._on_sync_clicked)
+        header_layout.addWidget(self.btn_sync_time)
+
+        # Pin Newest Data button (align last datapoint to edge)
+        self.btn_pin_newest = QPushButton("⇥ End")
+        self.btn_pin_newest.setCheckable(True)
+        self.btn_pin_newest.setFixedSize(55, 20)
+        self.btn_pin_newest.setStyleSheet(sync_btn_style)
+        self.btn_pin_newest.setToolTip(self._get_pin_tooltip(False))
+        self.btn_pin_newest.clicked.connect(self._on_pin_newest_clicked)
+        header_layout.addWidget(self.btn_pin_newest)
         
         header_layout.addStretch()
         self._main_layout.addLayout(header_layout)
@@ -132,6 +174,10 @@ class PlotWidget(QWidget):
             self.time_axis = TimeAxisItem(orientation='bottom')
             self.pg_widget = pg.PlotWidget(axisItems={'bottom': self.time_axis})
             self.pg_widget.setBackground(self.theme.bg_plot)
+
+        # Connect ViewBox range change signals for time sync across plots
+        self.pg_widget.getPlotItem().vb.sigXRangeChanged.connect(self._on_vb_x_range_changed)
+        self.pg_widget.getPlotItem().vb.sigYRangeChanged.connect(self._on_vb_y_range_changed)
         
         # Grid settings
         self.pg_widget.showGrid(x=True, y=True, alpha=0.2)
@@ -229,9 +275,99 @@ class PlotWidget(QWidget):
         self._is_source = False
         self._update_value_readout(epoch_time)
 
+    def _on_sync_clicked(self):
+        checked = self.btn_sync_time.isChecked()
+        self.sync_time_requested.emit(checked, self)
+
+    def set_sync_state(self, synced: bool):
+        self.btn_sync_time.blockSignals(True)
+        self.btn_sync_time.setChecked(synced)
+        self.btn_sync_time.setText("🔒 Synced" if synced else "🔗 Sync T")
+        self.btn_sync_time.setToolTip(
+            "Time axis locked across all rows (click to unlock)"
+            if synced else
+            "Lock / sync time axis across all rows (allows independent Y zoom)"
+        )
+        self.btn_sync_time.blockSignals(False)
+
+    def _on_vb_x_range_changed(self, vb, view_range):
+        if self.orientation != 'vertical':
+            self.time_range_changed.emit(self, tuple(view_range))
+
+    def _on_vb_y_range_changed(self, vb, view_range):
+        if self.orientation == 'vertical':
+            self.time_range_changed.emit(self, tuple(view_range))
+
+    def has_data(self) -> bool:
+        return self._df is not None and not self._df.empty
+
+    def get_time_range(self) -> Optional[tuple]:
+        vb = self.pg_widget.getPlotItem().vb
+        vr = vb.viewRange()
+        return tuple(vr[1]) if self.orientation == 'vertical' else tuple(vr[0])
+
+    def set_time_range(self, t_min: float, t_max: float):
+        vb = self.pg_widget.getPlotItem().vb
+        if self.orientation == 'vertical':
+            vb.setYRange(t_min, t_max, padding=0)
+        else:
+            vb.setXRange(t_min, t_max, padding=0)
+        if hasattr(self, 'vb2'):
+            self._update_views()
+
+    def _get_pin_tooltip(self, pinned: bool) -> str:
+        if self.orientation == 'vertical':
+            edge = "top" if not self.invert_y else "bottom"
+        else:
+            edge = "right"
+        if pinned:
+            return f"Last datapoint pinned to {edge} edge (click to unpin)"
+        else:
+            return f"Auto-place last datapoint at {edge} edge (click to enable)"
+
+    def _on_pin_newest_clicked(self):
+        checked = self.btn_pin_newest.isChecked()
+        self.pin_newest = checked
+        self.pin_newest_requested.emit(checked, self)
+
+    def set_pin_newest_state(self, pinned: bool):
+        self.pin_newest = pinned
+        self.btn_pin_newest.blockSignals(True)
+        self.btn_pin_newest.setChecked(pinned)
+        self.btn_pin_newest.setText("⇥ Pinned" if pinned else "⇥ End")
+        self.btn_pin_newest.setToolTip(self._get_pin_tooltip(pinned))
+        self.btn_pin_newest.blockSignals(False)
+
+    def _fit_x(self):
+        if self.pin_newest and self.has_data():
+            self._apply_pin_newest()
+        else:
+            self.pg_widget.enableAutoRange(axis=pg.ViewBox.XAxis)
+
+    def _apply_pin_newest(self, span_seconds: Optional[float] = None):
+        if not self.has_data():
+            return
+        t_max = self._x_data[-1]
+        if span_seconds is None or span_seconds <= 0:
+            if self._time_span_seconds is not None and self._time_span_seconds > 0:
+                span_seconds = self._time_span_seconds
+            elif len(self._x_data) > 1:
+                span_seconds = max(1.0, self._x_data[-1] - self._x_data[0])
+            else:
+                span_seconds = 60.0
+        t_min = t_max - span_seconds
+        self.set_time_range(t_min, t_max)
+
     def _auto_range(self):
-        """Reset the plot view to fit all data."""
-        self.pg_widget.enableAutoRange(axis=pg.ViewBox.XYAxes)
+        """Reset the plot view to fit all data, respecting pin_newest if active."""
+        if self.pin_newest and self.has_data():
+            if self.orientation == 'vertical':
+                self.pg_widget.enableAutoRange(axis=pg.ViewBox.XAxis)
+            else:
+                self.pg_widget.enableAutoRange(axis=pg.ViewBox.YAxis)
+            self._apply_pin_newest()
+        else:
+            self.pg_widget.enableAutoRange(axis=pg.ViewBox.XYAxes)
 
     def _update_value_readout(self, x_epoch: float):
         """Look up nearest data values at the given unix timestamp and display."""
@@ -400,6 +536,8 @@ class PlotWidget(QWidget):
 
 class PlotCanvas(QWidget):
     """Dynamic grid container for multiple PlotWidgets (1×1 to 4×4)."""
+    time_sync_changed = Signal(bool)
+    pin_newest_changed = Signal(bool)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -411,6 +549,9 @@ class PlotCanvas(QWidget):
         self.plots: List[PlotWidget] = []
         self._rows = 1
         self._cols = 1
+        self.time_sync_enabled = False
+        self.pin_newest_enabled = False
+        self._syncing_time = False
         self.set_grid_layout(1, 1)
 
     def set_theme(self, theme: Theme):
@@ -425,6 +566,18 @@ class PlotCanvas(QWidget):
         for pw in self.plots:
             try:
                 pw.crosshair_moved.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+            try:
+                pw.sync_time_requested.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+            try:
+                pw.time_range_changed.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+            try:
+                pw.pin_newest_requested.disconnect()
             except (RuntimeError, TypeError):
                 pass
 
@@ -442,23 +595,126 @@ class PlotCanvas(QWidget):
         for r in range(rows):
             for c in range(cols):
                 pw = PlotWidget(theme=self.theme)
+                pw.set_sync_state(self.time_sync_enabled)
+                pw.set_pin_newest_state(self.pin_newest_enabled)
                 self.plots.append(pw)
                 self._grid.addWidget(pw, r, c)
 
         self._sync_axes()
 
+        if self.time_sync_enabled:
+            tr = self.get_active_time_range()
+            if tr is not None:
+                self._syncing_time = True
+                try:
+                    for pw in self.plots:
+                        pw.set_time_range(tr[0], tr[1])
+                finally:
+                    self._syncing_time = False
+
     def _sync_axes(self):
         """Link Time axes and crosshair positions across all plots."""
-        # We manually link X to X for horizontal and Y to Y for vertical, or mixed.
-        # But `setXLink` is limited. Actually crosshair syncing handles values perfectly now!
-        # For pan/zoom syncing, we can rely on manual ViewBox linking if needed, but omitted for simplicity
-        # if orientations are mixed. We'll leave the sync mostly for crosshairs.
+        # Disconnect all existing inter-plot connections to avoid duplicate connections
+        for pw in self.plots:
+            try:
+                pw.crosshair_moved.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+            try:
+                pw.sync_time_requested.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+            try:
+                pw.time_range_changed.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+            try:
+                pw.pin_newest_requested.disconnect()
+            except (RuntimeError, TypeError):
+                pass
 
-        # Cross-plot crosshair sync
+        # Cross-plot crosshair sync, time range sync, and pin newest sync
         for i, src in enumerate(self.plots):
             for j, dst in enumerate(self.plots):
                 if i != j:
                     src.crosshair_moved.connect(dst.set_sync_time)
+            src.sync_time_requested.connect(self._on_sync_time_requested)
+            src.time_range_changed.connect(self._on_plot_time_range_changed)
+            src.pin_newest_requested.connect(self._on_pin_newest_requested)
+
+    def _on_sync_time_requested(self, enabled: bool, source_pw: PlotWidget):
+        self.set_time_sync(enabled, source_pw)
+
+    def set_time_sync(self, enabled: bool, source_pw: Optional[PlotWidget] = None):
+        """Toggle time-axis locking across all plots."""
+        self.time_sync_enabled = enabled
+        for pw in self.plots:
+            pw.set_sync_state(enabled)
+
+        if enabled:
+            target_range = None
+            if source_pw is not None and source_pw.has_data():
+                target_range = source_pw.get_time_range()
+            else:
+                for pw in self.plots:
+                    if pw.has_data():
+                        target_range = pw.get_time_range()
+                        break
+            if target_range is None:
+                if source_pw is not None:
+                    target_range = source_pw.get_time_range()
+                elif self.plots:
+                    target_range = self.plots[0].get_time_range()
+
+            if target_range is not None:
+                t_min, t_max = target_range
+                self._syncing_time = True
+                try:
+                    for pw in self.plots:
+                        if pw is not source_pw:
+                            pw.set_time_range(t_min, t_max)
+                finally:
+                    self._syncing_time = False
+
+        self.time_sync_changed.emit(enabled)
+
+    def _on_pin_newest_requested(self, enabled: bool, source_pw: PlotWidget):
+        self.set_pin_newest(enabled)
+
+    def set_pin_newest(self, enabled: bool):
+        """Toggle automatically pinning the latest datapoint to the right/end edge across all plots."""
+        self.pin_newest_enabled = enabled
+        for pw in self.plots:
+            pw.set_pin_newest_state(enabled)
+        self.pin_newest_changed.emit(enabled)
+
+    def _on_plot_time_range_changed(self, source_pw: PlotWidget, time_range: tuple):
+        """Propagate time range changes from source_pw to all other plots when sync is active."""
+        if not self.time_sync_enabled:
+            return
+        if self._syncing_time:
+            return
+        self._syncing_time = True
+        try:
+            t_min, t_max = time_range
+            for pw in self.plots:
+                if pw is not source_pw:
+                    pw.set_time_range(t_min, t_max)
+        finally:
+            self._syncing_time = False
+
+    def get_active_time_range(self, exclude_idx: Optional[int] = None) -> Optional[tuple]:
+        """Return the current time range from a plot that has data."""
+        for i, pw in enumerate(self.plots):
+            if exclude_idx is not None and i == exclude_idx:
+                continue
+            if pw.has_data():
+                return pw.get_time_range()
+        for i, pw in enumerate(self.plots):
+            if exclude_idx is not None and i == exclude_idx:
+                continue
+            return pw.get_time_range()
+        return None
 
     def update_plot_widget(self, idx: int, orientation: str, invert_y: bool = True) -> PlotWidget:
         """Replace a PlotWidget in the grid if its orientation needs changing."""
@@ -471,10 +727,24 @@ class PlotCanvas(QWidget):
         c = idx % self._cols
         
         new_pw = PlotWidget(theme=self.theme, orientation=orientation, invert_y=invert_y)
+        new_pw.set_sync_state(self.time_sync_enabled)
+        new_pw.set_pin_newest_state(self.pin_newest_enabled)
         
         # Unlink signals from old
         try:
             old_pw.crosshair_moved.disconnect()
+        except Exception:
+            pass
+        try:
+            old_pw.sync_time_requested.disconnect()
+        except Exception:
+            pass
+        try:
+            old_pw.time_range_changed.disconnect()
+        except Exception:
+            pass
+        try:
+            old_pw.pin_newest_requested.disconnect()
         except Exception:
             pass
             
@@ -485,6 +755,12 @@ class PlotCanvas(QWidget):
         self.plots[idx] = new_pw
         self._grid.addWidget(new_pw, r, c)
         
-        # Link up the crosshair syncs again
+        # Link up the crosshair and time range syncs again
         self._sync_axes()
+
+        if self.time_sync_enabled:
+            tr = self.get_active_time_range(exclude_idx=idx)
+            if tr is not None:
+                new_pw.set_time_range(tr[0], tr[1])
+
         return new_pw

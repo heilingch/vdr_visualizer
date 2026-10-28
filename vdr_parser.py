@@ -4,11 +4,18 @@ and extracts all available sensor data into a pandas DataFrame.
 """
 import pynmea2
 import numpy as np
-from datetime import datetime, date
+from datetime import datetime, date, timezone
 import pandas as pd
 import logging
 import csv
 import re
+
+# Precompiled pattern for the ISO8601 timestamp prefix used in raw .log files
+# Matches: "2026-10-24T13:45:10.523Z " at the start of a line
+_ISO_TS_RE = re.compile(
+    r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s'
+)
+
 
 # Category definitions for grouping variables in the UI
 VARIABLE_CATEGORIES = {
@@ -129,11 +136,34 @@ class VDRParser:
         return df
 
     def _parse_line(self, line, parsed_data, is_csv_mode=False, line_no=None):
-        """Parse a single line containing an NMEA sentence."""
-        # Clean OpenCPN CSV hex markers (this is now mostly handled before calling _parse_line for CSV)
+        """Parse a single line containing an NMEA sentence.
+
+        Supports two raw-file styles:
+          • Plain NMEA:    ``$GPRMC,134510,...``
+          • Prefixed NMEA: ``2026-10-24T13:45:10.523Z $GPRMC,134510,...``
+
+        When an ISO8601 prefix is present the precise per-line timestamp is used
+        directly, giving millisecond accuracy and correct timestamps for sentence
+        types (like $IIHDG) that carry no date/time fields of their own.
+        """
+        # Clean OpenCPN CSV hex markers (mostly handled before calling for CSV)
         line = line.replace('<0D><0A>', '').replace('\r', '').replace('\n', '')
 
-        # Find start of NMEA sentence
+        # ── Raw-mode ISO8601 prefix extraction ────────────────────────────────
+        # Many .log files prefix every sentence with "2026-10-24T13:45:10.523Z "
+        # Extract it early so even non-GPRMC lines get their own precise timestamp.
+        has_prefix_ts = False
+        if not is_csv_mode:
+            m = _ISO_TS_RE.match(line)
+            if m:
+                try:
+                    ts_str = m.group(1).replace('Z', '+00:00')
+                    self.current_datetime = datetime.fromisoformat(ts_str)
+                    has_prefix_ts = True
+                except Exception:
+                    pass  # keep whatever current_datetime was
+
+        # Find start of NMEA sentence ($  or  !)
         start_idx = line.find('$')
         if start_idx == -1:
             start_idx = line.find('!')
@@ -141,6 +171,19 @@ class VDRParser:
             return
 
         nmea_str = line[start_idx:]
+
+        # ── Manual fallback for sentence types pynmea2 does not know ─────────
+        # $IIMTA  – Meteorological Temperature, Air  (talker II, type MTA)
+        # Format: $IIMTA,<temp>,C*XX
+        if not is_csv_mode and 'MTA,' in nmea_str and self.current_datetime is not None:
+            try:
+                parts = nmea_str.split(',')
+                # parts[0] ends in "MTA", parts[1] is the numeric value
+                temp_val = float(parts[1])
+                parsed_data.append({'Air_Temp': temp_val, 'timestamp': self.current_datetime})
+            except Exception:
+                pass
+            return  # sentence fully handled
 
         # pynmea2 expects 5-char sentence IDs ($AABBB) but some sources
         # emit short IDs like $MTW or $VHW (3 chars). Pad with dummy talker.
@@ -154,18 +197,23 @@ class VDRParser:
         try:
             msg = pynmea2.parse(nmea_str)
 
-            # In raw text mode, derive timestamps from NMEA sentences
-            if not is_csv_mode:
+            # ── Raw-mode: update timestamp from NMEA sentence fields ──────────
+            # Only update if we did NOT already get a precise ISO8601 prefix ts.
+            if not is_csv_mode and not has_prefix_ts:
                 if hasattr(msg, 'datestamp') and hasattr(msg, 'timestamp'):
                     if msg.datestamp and msg.timestamp:
-                        self.current_datetime = datetime.combine(msg.datestamp, msg.timestamp)
+                        self.current_datetime = datetime.combine(
+                            msg.datestamp, msg.timestamp
+                        )
                 elif hasattr(msg, 'timestamp') and msg.timestamp:
                     if self.current_datetime is not None:
                         self.current_datetime = datetime.combine(
                             self.current_datetime.date(), msg.timestamp
                         )
                     else:
-                        self.current_datetime = datetime.combine(date.today(), msg.timestamp)
+                        self.current_datetime = datetime.combine(
+                            date.today(), msg.timestamp
+                        )
 
             if self.current_datetime is None:
                 return
@@ -179,6 +227,7 @@ class VDRParser:
             pass
         except Exception as e:
             self.logger.debug(f"Parse error at line {line_no}: {e}")
+
 
     def _safe_float(self, obj, attr):
         """Safely extract a float attribute from an NMEA message."""
