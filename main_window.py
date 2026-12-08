@@ -3,12 +3,14 @@ VDR Visualizer - Main Application Window
 """
 import sys
 import os
+import json
 from typing import List, Dict
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QComboBox, QLabel, QPushButton, QFileDialog, QDockWidget,
     QTreeWidget, QTreeWidgetItem, QCheckBox, QSpinBox, QMessageBox,
-    QGroupBox, QSplitter, QStatusBar, QDoubleSpinBox
+    QGroupBox, QSplitter, QStatusBar, QDoubleSpinBox, QDialog,
+    QScrollArea, QSizePolicy
 )
 from PySide6.QtCore import Qt, QTimer, QSettings
 from PySide6.QtGui import QFont, QAction, QActionGroup
@@ -16,7 +18,10 @@ import pyqtgraph as pg
 import pandas as pd
 
 from data_model import VDRDataModel
-from plot_widget import PlotCanvas, _dt_index_to_epoch
+from formula_engine import CalculatedVariable, default_calculated_variables
+from calculated_dialog import CalculatedVariablesDialog
+from collapsible_section import CollapsibleSection
+from plot_widget import PlotCanvas, _dt_index_to_epoch, set_custom_units
 from vdr_parser import VARIABLE_CATEGORIES, get_category
 from theme import get_theme, THEMES
 
@@ -33,6 +38,7 @@ class MainWindow(QMainWindow):
         self.current_files: List[str] = []
 
         self.settings = QSettings("VDRVisualizer", "OpenCPN")
+        self._load_calculated_settings()
         self.current_theme_name = self.settings.value("theme", "Dark")
         self.theme = get_theme(self.current_theme_name)
 
@@ -119,6 +125,12 @@ class MainWindow(QMainWindow):
         act_quit.triggered.connect(self.close)
         file_menu.addAction(act_quit)
 
+        data_menu = menu.addMenu("&Data")
+        act_calc = QAction("&Calculated Variables…", self)
+        act_calc.setShortcut("Ctrl+K")
+        act_calc.triggered.connect(self.open_calculated_dialog)
+        data_menu.addAction(act_calc)
+
     # ── Status Bar ────────────────────────────────────────────
     def _build_status_bar(self):
         self.status = QStatusBar()
@@ -138,13 +150,27 @@ class MainWindow(QMainWindow):
         title.setObjectName("ConfigTitle")
         main_vl.addWidget(title)
         
+        scroll_area = QScrollArea()
+        scroll_area.setWidgetResizable(True)
+        scroll_area.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
         scroll_content = QWidget()
-        layout = QVBoxLayout(scroll_content)
-        layout.setSpacing(6)
+        self._config_layout = QVBoxLayout(scroll_content)
+        self._config_layout.setContentsMargins(6, 6, 6, 6)
+        self._config_layout.setSpacing(6)
+
+        def _sec_expanded(key: str) -> bool:
+            return self.settings.value(f"section_expanded/{key}", "true") == "true"
+
+        def _make_section(key: str, label: str, expandable: bool = False) -> CollapsibleSection:
+            sec = CollapsibleSection(label, expanded=_sec_expanded(key), expandable_content=expandable)
+            sec.toggled.connect(lambda exp, k=key: self._on_section_toggled(k, exp))
+            return sec
 
         # ── File Section ──
-        grp_file = QGroupBox("File")
-        fl = QVBoxLayout(grp_file)
+        self.sec_file = _make_section("file", "File")
+        fl = self.sec_file.content_layout
 
         btn_load = QPushButton("📂  Load VDR File(s)")
         btn_load.clicked.connect(self.load_files_dialog)
@@ -168,11 +194,11 @@ class MainWindow(QMainWindow):
         self.spin_refresh.valueChanged.connect(self._on_refresh_interval_changed)
         rl.addWidget(self.spin_refresh)
         fl.addLayout(rl)
-        layout.addWidget(grp_file)
+        self._config_layout.addWidget(self.sec_file, 0)
 
         # ── Layout Section ──
-        grp_layout = QGroupBox("Plot Layout")
-        ll = QVBoxLayout(grp_layout)
+        self.sec_layout = _make_section("layout", "Plot Layout")
+        ll = self.sec_layout.content_layout
 
         gl = QHBoxLayout()
         gl.addWidget(QLabel("Rows:"))
@@ -195,11 +221,11 @@ class MainWindow(QMainWindow):
         self.chk_sync_time.toggled.connect(self._on_sync_time_checkbox_toggled)
         ll.addWidget(self.chk_sync_time)
 
-        layout.addWidget(grp_layout)
+        self._config_layout.addWidget(self.sec_layout, 0)
 
         # ── Variables Section ──
-        grp_vars = QGroupBox("Variable Assignment")
-        vl = QVBoxLayout(grp_vars)
+        self.sec_vars = _make_section("vars", "Variable Assignment", expandable=True)
+        vl = self.sec_vars.content_layout
 
         vl.addWidget(QLabel("Target Plot:"))
         self.plot_selector = QComboBox()
@@ -221,27 +247,35 @@ class MainWindow(QMainWindow):
         self.var_tree.setHeaderLabels(["Variable"])
         self.var_tree.setRootIsDecorated(True)
         self.var_tree.setIndentation(18)
+        self.var_tree.setMinimumHeight(140)
         self.var_tree.itemChanged.connect(self._on_var_tree_changed)
-        vl.addWidget(self.var_tree)
+        vl.addWidget(self.var_tree, stretch=1)
 
-        layout.addWidget(grp_vars)
+        self.btn_calc_vars = QPushButton("ƒ(x) Calculated Variables…")
+        self.btn_calc_vars.setToolTip(
+            "Define or manage calculated variables & standard marine formulas (TWD, TWA, TWS, …)"
+        )
+        self.btn_calc_vars.clicked.connect(self.open_calculated_dialog)
+        vl.addWidget(self.btn_calc_vars)
+
+        self._config_layout.addWidget(self.sec_vars, 1 if self.sec_vars.isExpanded() else 0)
 
         # ── Filters Section ──
-        grp_filter = QGroupBox("Data Filters")
-        flt = QVBoxLayout(grp_filter)
+        self.sec_filters = _make_section("filters", "Data Filters")
+        flt = self.sec_filters.content_layout
 
         flt.addWidget(QLabel("Downsample:"))
         self.combo_downsample = QComboBox()
         self.combo_downsample.addItems(
             ["None", "1s", "2s", "5s", "10s", "30s", "1min", "5min", "10min"]
         )
-        self.combo_downsample.currentTextChanged.connect(self.update_all_plots)
+        self.combo_downsample.currentTextChanged.connect(lambda _text: self.update_all_plots())
         flt.addWidget(self.combo_downsample)
 
         flt.addWidget(QLabel("Moving Average:"))
         self.combo_ma = QComboBox()
         self.combo_ma.addItems(["None"] + [f"{2**i} points" for i in range(1, 10)])
-        self.combo_ma.currentTextChanged.connect(self.update_all_plots)
+        self.combo_ma.currentTextChanged.connect(lambda _text: self.update_all_plots())
         flt.addWidget(self.combo_ma)
 
         flt.addWidget(QLabel("Time range (last N hours, 0 = all):"))
@@ -251,7 +285,7 @@ class MainWindow(QMainWindow):
         self.spin_hours.setSingleStep(0.5)
         self.spin_hours.setValue(0)
         self.spin_hours.setSpecialValueText("All data")
-        self.spin_hours.valueChanged.connect(self.update_all_plots)
+        self.spin_hours.valueChanged.connect(self._on_time_range_hours_changed)
         flt.addWidget(self.spin_hours)
 
         self.chk_pin_newest = QCheckBox("Pin newest data to edge (right / top)")
@@ -263,11 +297,22 @@ class MainWindow(QMainWindow):
         self.chk_pin_newest.toggled.connect(self._on_pin_newest_checkbox_toggled)
         flt.addWidget(self.chk_pin_newest)
 
-        layout.addWidget(grp_filter)
+        self._config_layout.addWidget(self.sec_filters, 0)
 
-        layout.addStretch()
-        
-        main_vl.addWidget(scroll_content)
+        self._bottom_spacer = QWidget()
+        self._bottom_spacer.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
+        self._config_layout.addWidget(
+            self._bottom_spacer, 0 if self.sec_vars.isExpanded() else 1
+        )
+
+        scroll_area.setWidget(scroll_content)
+        main_vl.addWidget(scroll_area)
+
+    def _on_section_toggled(self, key: str, expanded: bool):
+        self.settings.setValue(f"section_expanded/{key}", "true" if expanded else "false")
+        if key == "vars":
+            self._config_layout.setStretchFactor(self.sec_vars, 1 if expanded else 0)
+            self._config_layout.setStretchFactor(self._bottom_spacer, 0 if expanded else 1)
 
     def _toggle_config_panel(self):
         sizes = self.splitter.sizes()
@@ -322,6 +367,28 @@ class MainWindow(QMainWindow):
                 font-size: 13px;
             }}
             QWidget {{ background: {c_bg_app}; }}
+            QScrollArea {{ background: {c_bg_app}; border: none; }}
+            QFrame#CollapsibleSection {{
+                border: 1px solid {c_fg_dim};
+                border-radius: 4px;
+                background: {c_bg_plot};
+            }}
+            QWidget#SectionContent {{
+                background: {c_bg_plot};
+                border: none;
+            }}
+            QPushButton#SectionHeader {{
+                text-align: left;
+                padding: 5px 8px;
+                border: none;
+                border-radius: 3px;
+                background: transparent;
+                color: {c_accent};
+                font-weight: bold;
+            }}
+            QPushButton#SectionHeader:hover {{
+                background: {c_bg_app};
+            }}
             QGroupBox {{
                 font-weight: bold;
                 color: {c_accent};
@@ -443,6 +510,40 @@ class MainWindow(QMainWindow):
         self.canvas.set_theme(self.theme)
         self.update_all_plots()
 
+    # ── Calculated Variables ──────────────────────────────────
+    def _load_calculated_settings(self):
+        raw = self.settings.value("calculated_variables", None)
+        if raw is None:
+            calc_vars = default_calculated_variables()
+        else:
+            try:
+                items = json.loads(raw)
+                calc_vars = [CalculatedVariable.from_dict(d) for d in items]
+            except Exception:
+                calc_vars = default_calculated_variables()
+        self.model.set_calculated_variables(calc_vars)
+        set_custom_units(self.model.get_calculated_units())
+
+    def _save_calculated_settings(self, calc_vars: List[CalculatedVariable]):
+        payload = json.dumps([c.to_dict() for c in calc_vars])
+        self.settings.setValue("calculated_variables", payload)
+
+    def open_calculated_dialog(self):
+        dlg = CalculatedVariablesDialog(self.model, self.theme, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            new_vars = dlg.get_calculated_variables()
+            self._save_calculated_settings(new_vars)
+            self.model.set_calculated_variables(new_vars)
+            set_custom_units(self.model.get_calculated_units())
+            self._refresh_var_tree()
+            self.update_all_plots()
+            if self.model.raw_data is not None and not self.model.raw_data.empty:
+                n = len(self.model.available_variables)
+                rows = len(self.model.raw_data)
+                self.status.showMessage(
+                    f"Updated calculated variables  •  {rows:,} data points  •  {n} variables"
+                )
+
     # ── File Loading ──────────────────────────────────────────
     def load_files_dialog(self):
         last_dir = self.settings.value("last_dir", "")
@@ -458,15 +559,16 @@ class MainWindow(QMainWindow):
                 f"{len(files)} file(s): " + ", ".join(names[:3])
                 + ("…" if len(names) > 3 else "")
             )
-            self.reload_data()
+            self.reload_data(reset_zoom=True)
 
-    def reload_data(self):
+    def reload_data(self, reset_zoom: bool = False):
         if not self.current_files:
             return
         try:
             self.model.load_files(self.current_files)
+            set_custom_units(self.model.get_calculated_units())
             self._refresh_var_tree()
-            self.update_all_plots()
+            self.update_all_plots(reset_zoom=reset_zoom)
 
             n = len(self.model.available_variables)
             rows = len(self.model.raw_data) if self.model.raw_data is not None else 0
@@ -484,8 +586,8 @@ class MainWindow(QMainWindow):
         self.var_tree.clear()
 
         cats = self.model.available_categories
-        # Sort categories: known ones first, then Other
-        known_order = list(VARIABLE_CATEGORIES.keys())
+        # Sort categories: known ones first, then Calculated, then Other
+        known_order = list(VARIABLE_CATEGORIES.keys()) + ['Calculated']
         sorted_cats = sorted(
             cats.keys(),
             key=lambda c: (known_order.index(c) if c in known_order else 999, c)
@@ -650,9 +752,16 @@ class MainWindow(QMainWindow):
 
         self.update_all_plots()
 
-    def update_plot(self, plot_idx: int):
+    def _on_time_range_hours_changed(self, _value: float):
+        self.update_all_plots(reset_time_zoom=True)
+
+    def update_plot(self, plot_idx: int, reset_time_zoom: bool = False, reset_zoom: bool = False):
         if plot_idx >= len(self.canvas.plots):
             return
+
+        old_pw = self.canvas.plots[plot_idx]
+        had_data = old_pw.has_data()
+        prev_time_range = old_pw.get_time_range() if had_data else None
 
         orientation = self.plot_orientations.get(plot_idx, 'horizontal')
         is_top = self.plot_newest_top.get(plot_idx, False)
@@ -661,6 +770,8 @@ class MainWindow(QMainWindow):
         invert_y = not is_top
         
         pw = self.canvas.update_plot_widget(plot_idx, orientation, invert_y)
+        if reset_zoom:
+            pw.reset_view_auto_range()
         
         varlist = self.plot_variables.get(plot_idx, [])
 
@@ -699,13 +810,25 @@ class MainWindow(QMainWindow):
                 t_max = None
 
             if t_max is not None:
-                if span_seconds is None or span_seconds <= 0:
-                    if pw.has_data() and len(pw._x_data) > 1:
-                        eff_span = pw._x_data[-1] - pw._x_data[0]
-                    else:
-                        eff_span = 3600.0
-                else:
-                    eff_span = span_seconds
+                eff_span = None
+                if not reset_time_zoom and not reset_zoom and had_data and prev_time_range is not None:
+                    prev_span = abs(prev_time_range[1] - prev_time_range[0])
+                    if prev_span > 0:
+                        eff_span = prev_span
+
+                if eff_span is None:
+                    if span_seconds is not None and span_seconds > 0:
+                        eff_span = span_seconds
+                    elif self.canvas.time_sync_enabled:
+                        master_range = self.canvas.get_active_time_range(exclude_idx=plot_idx)
+                        if master_range is not None and abs(master_range[1] - master_range[0]) > 0:
+                            eff_span = abs(master_range[1] - master_range[0])
+                    if eff_span is None:
+                        if pw.has_data() and len(pw._x_data) > 1 and (pw._x_data[-1] - pw._x_data[0]) > 0:
+                            eff_span = pw._x_data[-1] - pw._x_data[0]
+                        else:
+                            eff_span = 3600.0
+
                 t_min = t_max - eff_span
                 pw.set_time_range(t_min, t_max)
         elif self.canvas.time_sync_enabled:
@@ -717,9 +840,9 @@ class MainWindow(QMainWindow):
             f"Plot {plot_idx + 1}  —  " + ", ".join(varlist)
         )
 
-    def update_all_plots(self):
+    def update_all_plots(self, reset_time_zoom: bool = False, reset_zoom: bool = False):
         for i in range(len(self.canvas.plots)):
-            self.update_plot(i)
+            self.update_plot(i, reset_time_zoom=reset_time_zoom, reset_zoom=reset_zoom)
 
 
 def main():

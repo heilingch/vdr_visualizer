@@ -45,8 +45,17 @@ VARIABLE_UNITS = {
     'VMG': 'kn', 'Leeway': '°',
 }
 
+CUSTOM_VARIABLE_UNITS: Dict[str, str] = {}
+
+def set_custom_units(units: Dict[str, str]) -> None:
+    """Register custom units for calculated variables."""
+    CUSTOM_VARIABLE_UNITS.clear()
+    CUSTOM_VARIABLE_UNITS.update(units)
+
 def get_unit(variable_name: str) -> str:
     """Return the unit string for a variable."""
+    if variable_name in CUSTOM_VARIABLE_UNITS:
+        return CUSTOM_VARIABLE_UNITS[variable_name]
     return VARIABLE_UNITS.get(variable_name, '')
 
 
@@ -81,6 +90,7 @@ class PlotWidget(QWidget):
         self.invert_y = invert_y
         self.pin_newest = False
         self._time_span_seconds: Optional[float] = None
+        self._vb2_unit: Optional[str] = None
         self.setStyleSheet(f"background: {self.theme.bg_app};")
 
         self._main_layout = QVBoxLayout(self)
@@ -178,6 +188,7 @@ class PlotWidget(QWidget):
         # Connect ViewBox range change signals for time sync across plots
         self.pg_widget.getPlotItem().vb.sigXRangeChanged.connect(self._on_vb_x_range_changed)
         self.pg_widget.getPlotItem().vb.sigYRangeChanged.connect(self._on_vb_y_range_changed)
+        self.pg_widget.getPlotItem().vb.sigResized.connect(self._update_views)
         
         # Grid settings
         self.pg_widget.showGrid(x=True, y=True, alpha=0.2)
@@ -358,16 +369,26 @@ class PlotWidget(QWidget):
         t_min = t_max - span_seconds
         self.set_time_range(t_min, t_max)
 
+    def reset_view_auto_range(self):
+        """Re-enable auto-ranging on primary and secondary ViewBoxes."""
+        self.pg_widget.enableAutoRange(axis=pg.ViewBox.XYAxes)
+        if hasattr(self, 'vb2'):
+            self.vb2.enableAutoRange(axis=pg.ViewBox.XYAxes)
+
     def _auto_range(self):
         """Reset the plot view to fit all data, respecting pin_newest if active."""
         if self.pin_newest and self.has_data():
             if self.orientation == 'vertical':
                 self.pg_widget.enableAutoRange(axis=pg.ViewBox.XAxis)
+                if hasattr(self, 'vb2'):
+                    self.vb2.enableAutoRange(axis=pg.ViewBox.XAxis)
             else:
                 self.pg_widget.enableAutoRange(axis=pg.ViewBox.YAxis)
+                if hasattr(self, 'vb2'):
+                    self.vb2.enableAutoRange(axis=pg.ViewBox.YAxis)
             self._apply_pin_newest()
         else:
-            self.pg_widget.enableAutoRange(axis=pg.ViewBox.XYAxes)
+            self.reset_view_auto_range()
 
     def _update_value_readout(self, x_epoch: float):
         """Look up nearest data values at the given unix timestamp and display."""
@@ -421,9 +442,15 @@ class PlotWidget(QWidget):
     def plot_data(self, df):
         """Plot a pandas DataFrame with DatetimeIndex. Uses multiple Y axes if units mismatch."""
         self.pg_widget.clear()
-        
-        # Clean up any existing second Y-axis
+
+        # Preserve user zoom on secondary value axis if active and same unit persists
+        saved_vb2_unit = None
+        saved_vb2_val_range = None
         if hasattr(self, 'vb2'):
+            val_axis = 0 if self.orientation == 'vertical' else 1
+            if self.vb2.autoRangeEnabled()[val_axis] is False:
+                saved_vb2_unit = self._vb2_unit
+                saved_vb2_val_range = tuple(self.vb2.viewRange()[val_axis])
             p = self.pg_widget.getPlotItem()
             p.scene().removeItem(self.vb2)
             if self.orientation == 'vertical':
@@ -431,6 +458,7 @@ class PlotWidget(QWidget):
             else:
                 p.hideAxis('right')
             del self.vb2
+            self._vb2_unit = None
             
         self.curves.clear()
         self.legend.clear()
@@ -465,6 +493,7 @@ class PlotWidget(QWidget):
             # Setup secondary axis for secondary units
             p = self.pg_widget.getPlotItem()
             self.vb2 = pg.ViewBox()
+            self._vb2_unit = secondary_unit
             
             if self.orientation == 'vertical':
                 p.showAxis('top')
@@ -482,8 +511,6 @@ class PlotWidget(QWidget):
             # Style secondary axis
             ax_sec.setTextPen(pg.mkPen(self.theme.fg_text))
             ax_sec.setPen(pg.mkPen(self.theme.fg_dim))
-            
-            p.vb.sigResized.connect(self._update_views)
 
         y_labels_primary = []
         y_labels_secondary = []
@@ -532,6 +559,11 @@ class PlotWidget(QWidget):
         
         if hasattr(self, 'vb2'):
             self._update_views()
+            if saved_vb2_val_range is not None and secondary_unit == saved_vb2_unit:
+                if self.orientation == 'vertical':
+                    self.vb2.setXRange(saved_vb2_val_range[0], saved_vb2_val_range[1], padding=0)
+                else:
+                    self.vb2.setYRange(saved_vb2_val_range[0], saved_vb2_val_range[1], padding=0)
 
 
 class PlotCanvas(QWidget):
